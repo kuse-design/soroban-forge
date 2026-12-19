@@ -2,18 +2,21 @@
 //!
 //! Authorization model:
 //! - `subscribe` requires the subscriber.
-//! - `charge` requires the provider.
+//! - `charge` requires the provider; pull-mode charges spend the
+//!   subscriber's token allowance, so the subscriber does not sign them.
 //! - `cancel` requires the subscriber.
 //! - `authorize_provider` / `revoke_provider` require the subscriber.
 //! - `subscribe_on_behalf_of` requires the provider + a subscriber opt-in.
 //! - `pause` and `resume` require the subscriber.
-//! - `charge_catchup` requires the provider and the subscriber for token transfer.
+//! - `charge_catchup` requires the provider and spends the same allowance.
 
-use crate::{SorobanForgeSubscriptionPaymentsClient, SubscriptionPayments, SubscriptionStatus};
+use crate::{
+    MetricQuota, SorobanForgeSubscriptionPaymentsClient, SubscriptionPayments, SubscriptionStatus,
+};
 use soroban_sdk::testutils::{
     Address as _, AuthorizedFunction, AuthorizedInvocation, Ledger as _, MockAuth, MockAuthInvoke,
 };
-use soroban_sdk::token::StellarAssetClient;
+use soroban_sdk::token::{StellarAssetClient, TokenClient};
 use soroban_sdk::{Address, Env, IntoVal, InvokeError, Symbol};
 
 const START: u64 = 1_000_000;
@@ -98,38 +101,149 @@ fn subscribe_rejects_signature_from_non_subscriber() {
 }
 
 #[test]
-fn charge_accepts_provider_signature_with_subscriber_token_auth() {
+fn deposit_rejects_signature_from_non_subscriber() {
+    let (env, _token, contract_id, client, accounts) = setup!();
+    let id = client.subscribe(&accounts.user1, &accounts.user2, &_token, &AMOUNT, &PERIOD);
+    let wrong_signer = &accounts.user2;
+    env.mock_auths(&[MockAuth {
+        address: wrong_signer,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "deposit",
+            args: (&id, AMOUNT).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_auth_abort!(client.try_deposit(&id, &AMOUNT));
+}
+
+#[test]
+fn withdraw_balance_rejects_signature_from_non_subscriber() {
+    let (env, token, contract_id, client, accounts) = setup!();
+    let id = client.subscribe(&accounts.user1, &accounts.user2, &token, &AMOUNT, &PERIOD);
+    client.deposit(&id, &AMOUNT);
+    let wrong_signer = &accounts.user2;
+    env.mock_auths(&[MockAuth {
+        address: wrong_signer,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "withdraw_balance",
+            args: (&id, AMOUNT).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert_auth_abort!(client.try_withdraw_balance(&id, &AMOUNT));
+}
+
+fn provider_only(
+    env: &Env,
+    contract_id: &Address,
+    provider: &Address,
+    fn_name: &str,
+    args: soroban_sdk::Vec<soroban_sdk::Val>,
+) {
+    env.mock_auths(&[MockAuth {
+        address: provider,
+        invoke: &MockAuthInvoke {
+            contract: contract_id,
+            fn_name,
+            args,
+            sub_invokes: &[],
+        },
+    }]);
+}
+
+#[test]
+fn charge_bills_on_the_provider_signature_alone_under_the_allowance() {
     let (env, token, contract_id, client, accounts) = setup!();
     let subscriber = &accounts.user1;
     let provider = &accounts.user2;
-
+    crate::approve_pulls(&env, &token, subscriber, &contract_id);
     let id = client.subscribe(subscriber, provider, &token, &AMOUNT, &PERIOD);
-
     env.ledger().set_timestamp(START + PERIOD);
+    let tokens = TokenClient::new(&env, &token);
+    let allowance = tokens.allowance(subscriber, &contract_id);
 
-    env.mock_auths(&[
-        MockAuth {
-            address: provider,
-            invoke: &MockAuthInvoke {
-                contract: &contract_id,
-                fn_name: "charge",
-                args: (id,).into_val(&env),
-                sub_invokes: &[],
-            },
-        },
-        MockAuth {
-            address: subscriber,
-            invoke: &MockAuthInvoke {
-                contract: &token,
-                fn_name: "transfer",
-                args: (subscriber, provider, AMOUNT).into_val(&env),
-                sub_invokes: &[],
-            },
-        },
-    ]);
+    provider_only(&env, &contract_id, provider, "charge", (id,).into_val(&env));
 
     let billed = client.try_charge(&id).expect("outer ok").unwrap();
     assert_eq!(billed, AMOUNT);
+    assert_eq!(tokens.balance(subscriber), 10_000 - AMOUNT);
+    assert_eq!(tokens.balance(provider), AMOUNT);
+    assert_eq!(
+        tokens.allowance(subscriber, &contract_id),
+        allowance - AMOUNT
+    );
+    assert_eq!(
+        client.get_subscription(&id).status,
+        SubscriptionStatus::Active
+    );
+}
+
+#[test]
+fn charge_without_an_allowance_moves_nothing_and_goes_past_due() {
+    let (env, token, contract_id, client, accounts) = setup!();
+    let subscriber = &accounts.user1;
+    let provider = &accounts.user2;
+    let id = client.subscribe(subscriber, provider, &token, &AMOUNT, &PERIOD);
+    env.ledger().set_timestamp(START + PERIOD);
+
+    provider_only(&env, &contract_id, provider, "charge", (id,).into_val(&env));
+
+    assert_eq!(client.try_charge(&id).expect("outer ok").unwrap(), 0);
+    let tokens = TokenClient::new(&env, &token);
+    assert_eq!(tokens.balance(subscriber), 10_000);
+    assert_eq!(tokens.balance(provider), 0);
+    let sub = client.get_subscription(&id);
+    assert_eq!(sub.status, SubscriptionStatus::PastDue);
+    assert_eq!(sub.last_charged, START);
+}
+
+#[test]
+fn charge_with_too_small_an_allowance_moves_nothing() {
+    let (env, token, contract_id, client, accounts) = setup!();
+    let subscriber = &accounts.user1;
+    let provider = &accounts.user2;
+    TokenClient::new(&env, &token).approve(
+        subscriber,
+        &contract_id,
+        &(AMOUNT - 1),
+        &(env.ledger().sequence() + 1_000),
+    );
+    let id = client.subscribe(subscriber, provider, &token, &AMOUNT, &PERIOD);
+    env.ledger().set_timestamp(START + PERIOD);
+
+    provider_only(&env, &contract_id, provider, "charge", (id,).into_val(&env));
+
+    assert_eq!(client.try_charge(&id).expect("outer ok").unwrap(), 0);
+    assert_eq!(TokenClient::new(&env, &token).balance(provider), 0);
+    assert_eq!(
+        client.get_subscription(&id).status,
+        SubscriptionStatus::PastDue
+    );
+}
+
+#[test]
+fn auto_topup_pulls_on_the_provider_signature_alone_under_the_allowance() {
+    let (env, token, contract_id, client, accounts) = setup!();
+    let subscriber = &accounts.user1;
+    let provider = &accounts.user2;
+    crate::approve_pulls(&env, &token, subscriber, &contract_id);
+    let id = client.subscribe(subscriber, provider, &token, &AMOUNT, &PERIOD);
+    client.deposit(&id, &1);
+    client.configure_auto_topup(&id, &0, &(AMOUNT * 2));
+    env.ledger().set_timestamp(START + PERIOD);
+
+    provider_only(&env, &contract_id, provider, "charge", (id,).into_val(&env));
+
+    assert_eq!(client.try_charge(&id).expect("outer ok").unwrap(), AMOUNT);
+    let tokens = TokenClient::new(&env, &token);
+    assert_eq!(tokens.balance(provider), AMOUNT);
+    assert_eq!(tokens.balance(subscriber), 10_000 - 1 - AMOUNT * 2);
+    assert_eq!(
+        client.get_subscription(&id).prepaid_balance,
+        Some(1 + AMOUNT * 2 - AMOUNT)
+    );
 }
 
 #[test]
@@ -604,40 +718,54 @@ fn blank_envelope_aborts_resume_without_changing_state() {
 }
 
 #[test]
-fn charge_catchup_accepts_provider_and_subscriber_token_authorization() {
+fn charge_catchup_bills_on_the_provider_signature_alone_under_the_allowance() {
+    let (env, token, contract_id, client, accounts) = setup!();
+    let subscriber = &accounts.user1;
+    let provider = &accounts.user2;
+    crate::approve_pulls(&env, &token, subscriber, &contract_id);
+    let id = client.subscribe(subscriber, provider, &token, &AMOUNT, &PERIOD);
+    env.ledger().set_timestamp(START + PERIOD * 2);
+
+    provider_only(
+        &env,
+        &contract_id,
+        provider,
+        "charge_catchup",
+        (id, 2_u32).into_val(&env),
+    );
+
+    let billed = client
+        .try_charge_catchup(&id, &2)
+        .expect("outer ok")
+        .unwrap();
+    assert_eq!(billed, AMOUNT * 2);
+    assert_eq!(TokenClient::new(&env, &token).balance(provider), AMOUNT * 2);
+    assert_eq!(
+        client.get_subscription(&id).last_charged,
+        START + PERIOD * 2
+    );
+}
+
+#[test]
+fn charge_catchup_without_an_allowance_fails_and_changes_nothing() {
     let (env, token, contract_id, client, accounts) = setup!();
     let subscriber = &accounts.user1;
     let provider = &accounts.user2;
     let id = client.subscribe(subscriber, provider, &token, &AMOUNT, &PERIOD);
     env.ledger().set_timestamp(START + PERIOD);
+    let before = client.get_subscription(&id);
 
-    env.mock_auths(&[
-        MockAuth {
-            address: provider,
-            invoke: &MockAuthInvoke {
-                contract: &contract_id,
-                fn_name: "charge_catchup",
-                args: (id, 1_u32).into_val(&env),
-                sub_invokes: &[],
-            },
-        },
-        MockAuth {
-            address: subscriber,
-            invoke: &MockAuthInvoke {
-                contract: &token,
-                fn_name: "transfer",
-                args: (subscriber, provider, AMOUNT).into_val(&env),
-                sub_invokes: &[],
-            },
-        },
-    ]);
+    provider_only(
+        &env,
+        &contract_id,
+        provider,
+        "charge_catchup",
+        (id, 1_u32).into_val(&env),
+    );
 
-    let billed = client
-        .try_charge_catchup(&id, &1)
-        .expect("outer ok")
-        .unwrap();
-    assert_eq!(billed, AMOUNT);
-    assert_eq!(client.get_subscription(&id).last_charged, START + PERIOD);
+    assert!(client.try_charge_catchup(&id, &1).is_err());
+    assert_eq!(client.get_subscription(&id), before);
+    assert_eq!(TokenClient::new(&env, &token).balance(subscriber), 10_000);
 }
 
 #[test]
@@ -733,41 +861,90 @@ fn blank_envelope_aborts_charge_catchup_without_changing_state_or_balances() {
 }
 
 #[test]
-fn charge_catchup_authorization_tree_contains_provider_and_token_transfer_frames() {
+fn set_quotas_rejects_provider_signature_and_preserves_subscription() {
+    let (env, token, contract_id, client, accounts) = setup!();
+    let id = client.subscribe(&accounts.user1, &accounts.user2, &token, &AMOUNT, &PERIOD);
+    let quotas = soroban_sdk::vec![
+        &env,
+        MetricQuota {
+            metric: Symbol::new(&env, "api_calls"),
+            included_units: 10,
+            overage_price: 2,
+            bucket_units: 5,
+            max_overage_units: None,
+        },
+    ];
+    let before = client.get_subscription(&id);
+    env.mock_auths(&[MockAuth {
+        address: &accounts.user2,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "set_quotas",
+            args: (id, quotas.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert_auth_abort!(client.try_set_quotas(&id, &quotas));
+    assert_eq!(client.get_subscription(&id), before);
+}
+
+#[test]
+fn record_usage_rejects_subscriber_signature_and_preserves_meter() {
+    let (env, token, contract_id, client, accounts) = setup!();
+    let id = client.subscribe(&accounts.user1, &accounts.user2, &token, &AMOUNT, &PERIOD);
+    let quotas = soroban_sdk::vec![
+        &env,
+        MetricQuota {
+            metric: Symbol::new(&env, "api_calls"),
+            included_units: 10,
+            overage_price: 2,
+            bucket_units: 5,
+            max_overage_units: None,
+        },
+    ];
+    client.set_quotas(&id, &quotas);
+    let metric = Symbol::new(&env, "api_calls");
+    env.mock_auths(&[MockAuth {
+        address: &accounts.user1,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "record_usage",
+            args: (id, metric.clone(), 3_u64).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert_auth_abort!(client.try_record_usage(&id, &metric, &3));
+    assert_eq!(client.get_usage(&id, &metric).units, 0);
+}
+
+#[test]
+fn charge_catchup_authorization_tree_contains_only_the_provider() {
     let (env, token, contract_id, client, accounts) = setup!();
     let subscriber = &accounts.user1;
     let provider = &accounts.user2;
+    crate::approve_pulls(&env, &token, subscriber, &contract_id);
     let id = client.subscribe(subscriber, provider, &token, &AMOUNT, &PERIOD);
     env.ledger().set_timestamp(START + PERIOD);
     env.mock_all_auths_allowing_non_root_auth();
 
     assert_eq!(client.charge_catchup(&id, &1), AMOUNT);
 
+    // The token pull runs under the subscriber's allowance with the contract
+    // as spender, so no subscriber signature is part of the charge.
     assert_eq!(
         env.auths(),
-        [
-            (
-                provider.clone(),
-                AuthorizedInvocation {
-                    function: AuthorizedFunction::Contract((
-                        contract_id.clone(),
-                        Symbol::new(&env, "charge_catchup"),
-                        (id, 1_u32).into_val(&env),
-                    )),
-                    sub_invocations: std::vec![],
-                },
-            ),
-            (
-                subscriber.clone(),
-                AuthorizedInvocation {
-                    function: AuthorizedFunction::Contract((
-                        token.clone(),
-                        Symbol::new(&env, "transfer"),
-                        (subscriber, provider, AMOUNT).into_val(&env),
-                    )),
-                    sub_invocations: std::vec![],
-                },
-            ),
-        ],
+        [(
+            provider.clone(),
+            AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    contract_id.clone(),
+                    Symbol::new(&env, "charge_catchup"),
+                    (id, 1_u32).into_val(&env),
+                )),
+                sub_invocations: std::vec![],
+            },
+        )],
     );
 }

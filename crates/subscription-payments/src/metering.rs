@@ -1,6 +1,9 @@
 //! Metered-usage suite for subscription payments: exact overage math, period
 //! boundaries, caps, and rollover.
 //!
+//! Settlement coverage: real SEP-41 transfers on `charge()`, transfer-before-
+//! state ordering, arrears-retry on failure, and conservation across periods.
+//!
 //! Layered like the crate's other suites:
 //! - **Pure derivation** — [`period_amount`] and its helpers, with no
 //!   `Env`-backed state, exercised directly at bucket/cap/overflow
@@ -14,7 +17,8 @@
 
 use crate::{
     billable_buckets, metric_overage, period_amount, usage_units, validate_quotas, MetricQuota,
-    SorobanForgeSubscriptionPaymentsClient, SubscriptionPayments, UsageRecord, MAX_QUOTAS,
+    SorobanForgeSubscriptionPaymentsClient, SubscriptionPayments, SubscriptionStatus, UsageRecord,
+    MAX_QUOTAS,
 };
 use soroban_forge_shared_utils::ForgeError;
 use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
@@ -94,6 +98,7 @@ macro_rules! setup {
         let accounts = soroban_forge_test_utils::TestAccounts::generate(&env);
 
         token_admin.mint(&accounts.user1, &10_000_000_i128);
+        crate::approve_pulls(&env, &token, &accounts.user1, &contract_id);
         let subscription_id = client.subscribe(
             &accounts.user1,
             &accounts.validator,
@@ -758,6 +763,12 @@ fn record_usage_is_rejected_once_the_subscription_leaves_active() {
     let broke = Address::generate(&env);
     StellarAssetClient::new(&env, &client.get_subscription(&subscription_id).token)
         .mint(&broke, &10_i128);
+    crate::approve_pulls(
+        &env,
+        &client.get_subscription(&subscription_id).token,
+        &broke,
+        &client.address,
+    );
     let broke_id = client.subscribe(
         &broke,
         &client.get_subscription(&subscription_id).provider,
@@ -943,6 +954,7 @@ fn a_failed_settlement_publishes_no_metering_events() {
     // fail and roll the whole invocation back.
     let broke = Address::generate(&env);
     StellarAssetClient::new(&env, &token).mint(&broke, &AMOUNT);
+    crate::approve_pulls(&env, &token, &broke, &client.address);
     let broke_id = client.subscribe(&broke, &accounts.validator, &token, &AMOUNT, &PERIOD);
     client.set_quotas(&broke_id, &calls_and_bytes(&env));
     client.record_usage(&broke_id, &Symbol::new(&env, CALLS), &11_001);
@@ -956,6 +968,316 @@ fn a_failed_settlement_publishes_no_metering_events() {
     let calls = Symbol::new(&env, CALLS);
     assert_eq!(client.get_usage(&broke_id, &calls).units, 11_001);
     assert_eq!(client.quote_period(&broke_id), AMOUNT + 50);
+}
+
+// ---------------------------------------------------------------------------
+// Settlement: transfer-before-state and conservation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn arrears_reconciliation_matrix_is_exact_partial_repeat_safe_and_atomic() {
+    let (env, _token, token_client, client, accounts, subscription_id) =
+        setup_with_quotas!(calls_and_bytes);
+    let calls = Symbol::new(&env, CALLS);
+    let provider = client.get_subscription(&subscription_id).provider.clone();
+    let due = AMOUNT + 50;
+
+    client.record_usage(&subscription_id, &calls, &11_001);
+    assert_eq!(client.quote_period(&subscription_id), due);
+    assert_eq!(client.deposit(&subscription_id, &due), due);
+    let deposits = events_named(&env, &client.address, "deposited");
+    assert_eq!(deposits.len(), 1);
+    assert_eq!(data_field(&deposits[0].1, "amount"), sc_i128(due));
+    assert_eq!(data_field(&deposits[0].1, "balance_after"), sc_i128(due));
+
+    env.ledger().set_timestamp(START + PERIOD);
+    assert_eq!(client.charge(&subscription_id), due);
+    let charged = events_named(&env, &client.address, "charged");
+    let debited = events_named(&env, &client.address, "balance_debited");
+
+    let settled = client.get_subscription(&subscription_id);
+    assert_eq!(settled.prepaid_balance, Some(0));
+    assert_eq!(settled.last_charged, START + PERIOD);
+    assert_eq!(settled.status, SubscriptionStatus::Active);
+    assert_eq!(settled.failed_attempts, 0);
+    assert_eq!(settled.paused_at, None);
+    assert_eq!(settled.quotas, calls_and_bytes(&env));
+    assert_eq!(token_client.balance(&accounts.user1), 10_000_000 - due);
+    assert_eq!(token_client.balance(&provider), due);
+    assert_eq!(token_client.balance(&client.address), 0);
+    let usage_after = client.get_usage(&subscription_id, &calls);
+    assert_eq!(usage_after.units, 0);
+    assert_eq!(usage_after.period_start, START + PERIOD);
+    assert_eq!(client.quote_period(&subscription_id), AMOUNT);
+
+    assert_eq!(charged.len(), 1);
+    assert_eq!(data_field(&charged[0].1, "amount"), sc_i128(due));
+    assert_eq!(
+        data_field(&charged[0].1, "last_charged"),
+        ScVal::U64(START + PERIOD)
+    );
+    assert_eq!(
+        data_field(&charged[0].1, "next_charge_at"),
+        ScVal::U64(START + PERIOD * 2)
+    );
+    assert_eq!(debited.len(), 1);
+    assert_eq!(data_field(&debited[0].1, "amount"), sc_i128(due));
+    assert_eq!(data_field(&debited[0].1, "balance_after"), sc_i128(0));
+
+    let before_repeat = client.get_subscription(&subscription_id);
+    let subscriber_before = token_client.balance(&accounts.user1);
+    let provider_before = token_client.balance(&provider);
+    let contract_before = token_client.balance(&client.address);
+    assert_eq!(client.charge(&subscription_id), 0);
+    assert_no_reconciliation_events(&env, &client.address);
+    assert_eq!(client.get_subscription(&subscription_id), before_repeat);
+    assert_eq!(token_client.balance(&accounts.user1), subscriber_before);
+    assert_eq!(token_client.balance(&provider), provider_before);
+    assert_eq!(token_client.balance(&client.address), contract_before);
+
+    client.record_usage(&subscription_id, &calls, &11_001);
+    let partial = AMOUNT / 2;
+    assert_eq!(client.deposit(&subscription_id, &partial), partial);
+    let before_insufficient = client.get_subscription(&subscription_id);
+    let quote_before = client.quote_period(&subscription_id);
+    let usage_before = client.get_usage(&subscription_id, &calls);
+    let subscriber_before = token_client.balance(&accounts.user1);
+    let provider_before = token_client.balance(&provider);
+    let contract_before = token_client.balance(&client.address);
+    assert_eq!(quote_before, due);
+    assert_eq!(usage_before.units, 11_001);
+    assert_eq!(usage_before.period_start, START + PERIOD);
+
+    env.ledger().set_timestamp(START + PERIOD * 2);
+    assert_eq!(client.charge(&subscription_id), 0);
+    assert_no_reconciliation_events(&env, &client.address);
+    let mut expected_after_failure = before_insufficient.clone();
+    expected_after_failure.status = SubscriptionStatus::PastDue;
+    expected_after_failure.failed_attempts = before_insufficient.failed_attempts + 1;
+    assert_eq!(
+        client.get_subscription(&subscription_id),
+        expected_after_failure
+    );
+    assert_eq!(client.quote_period(&subscription_id), quote_before);
+    assert_eq!(client.get_usage(&subscription_id, &calls), usage_before);
+    assert_eq!(token_client.balance(&accounts.user1), subscriber_before);
+    assert_eq!(token_client.balance(&provider), provider_before);
+    assert_eq!(token_client.balance(&client.address), contract_before);
+
+    let before_invalid = client.get_subscription(&subscription_id);
+    let err = client
+        .try_deposit(&subscription_id, &0)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, ForgeError::InvalidInput);
+    assert_no_reconciliation_events(&env, &client.address);
+    assert_eq!(client.get_subscription(&subscription_id), before_invalid);
+    assert_eq!(client.quote_period(&subscription_id), quote_before);
+    assert_eq!(client.get_usage(&subscription_id, &calls), usage_before);
+    assert_eq!(token_client.balance(&accounts.user1), subscriber_before);
+    assert_eq!(token_client.balance(&provider), provider_before);
+    assert_eq!(token_client.balance(&client.address), contract_before);
+
+    assert_eq!(client.deposit(&subscription_id, &(due - partial)), due);
+    assert_eq!(client.charge(&subscription_id), due);
+    let charged = events_named(&env, &client.address, "charged");
+    let debited = events_named(&env, &client.address, "balance_debited");
+    let settled = client.get_subscription(&subscription_id);
+    assert_eq!(settled.prepaid_balance, Some(0));
+    assert_eq!(settled.last_charged, START + PERIOD * 2);
+    assert_eq!(settled.status, SubscriptionStatus::Active);
+    assert_eq!(settled.failed_attempts, 0);
+    assert_eq!(settled.paused_at, None);
+    assert_eq!(token_client.balance(&accounts.user1), 10_000_000 - due * 2);
+    assert_eq!(token_client.balance(&provider), due * 2);
+    assert_eq!(token_client.balance(&client.address), 0);
+    let usage_after = client.get_usage(&subscription_id, &calls);
+    assert_eq!(usage_after.units, 0);
+    assert_eq!(usage_after.period_start, START + PERIOD * 2);
+    assert_eq!(client.quote_period(&subscription_id), AMOUNT);
+    assert_eq!(charged.len(), 1);
+    assert_eq!(data_field(&charged[0].1, "amount"), sc_i128(due));
+    assert_eq!(
+        data_field(&charged[0].1, "last_charged"),
+        ScVal::U64(START + PERIOD * 2)
+    );
+    assert_eq!(debited.len(), 1);
+    assert_eq!(data_field(&debited[0].1, "amount"), sc_i128(due));
+    assert_eq!(data_field(&debited[0].1, "balance_after"), sc_i128(0));
+
+    let before_repeat = client.get_subscription(&subscription_id);
+    let subscriber_before = token_client.balance(&accounts.user1);
+    let provider_before = token_client.balance(&provider);
+    assert_eq!(client.charge(&subscription_id), 0);
+    assert_no_reconciliation_events(&env, &client.address);
+    assert_eq!(client.get_subscription(&subscription_id), before_repeat);
+    assert_eq!(token_client.balance(&accounts.user1), subscriber_before);
+    assert_eq!(token_client.balance(&provider), provider_before);
+}
+
+#[test]
+fn metered_catchup_errors_leave_reconciliation_inputs_untouched() {
+    let (env, token, token_client, client, accounts, _subscription_id) = setup!();
+    let provider = accounts.validator.clone();
+    let subscriber = Address::generate(&env);
+    let subscription_id = client.subscribe(&subscriber, &provider, &token, &AMOUNT, &PERIOD);
+    client.set_quotas(&subscription_id, &calls_and_bytes(&env));
+    let calls = Symbol::new(&env, CALLS);
+    client.record_usage(&subscription_id, &calls, &11_001);
+    env.ledger().set_timestamp(START + PERIOD);
+
+    let before = client.get_subscription(&subscription_id);
+    let quote_before = client.quote_period(&subscription_id);
+    let usage_before = client.get_usage(&subscription_id, &calls);
+    let subscriber_before = token_client.balance(&subscriber);
+    let provider_before = token_client.balance(&provider);
+    let contract_before = token_client.balance(&client.address);
+    assert_eq!(quote_before, AMOUNT + 50);
+
+    assert_eq!(
+        client
+            .try_charge_catchup(&subscription_id, &33)
+            .unwrap_err()
+            .unwrap(),
+        ForgeError::InvalidInput
+    );
+    assert_no_reconciliation_events(&env, &client.address);
+    assert_eq!(client.get_subscription(&subscription_id), before);
+    assert_eq!(client.quote_period(&subscription_id), quote_before);
+    assert_eq!(client.get_usage(&subscription_id, &calls), usage_before);
+    assert_eq!(token_client.balance(&subscriber), subscriber_before);
+    assert_eq!(token_client.balance(&provider), provider_before);
+    assert_eq!(token_client.balance(&client.address), contract_before);
+
+    assert_eq!(
+        client
+            .try_charge_catchup(&subscription_id, &1)
+            .unwrap_err()
+            .unwrap(),
+        ForgeError::TokenTransferFailed
+    );
+    assert_no_reconciliation_events(&env, &client.address);
+    assert_eq!(client.get_subscription(&subscription_id), before);
+    assert_eq!(client.quote_period(&subscription_id), quote_before);
+    assert_eq!(client.get_usage(&subscription_id, &calls), usage_before);
+    assert_eq!(token_client.balance(&subscriber), subscriber_before);
+    assert_eq!(token_client.balance(&provider), provider_before);
+    assert_eq!(token_client.balance(&client.address), contract_before);
+}
+
+#[test]
+fn charge_transfers_the_derived_amount_from_subscriber_to_provider() {
+    let (env, _token, _tc, client, accounts, subscription_id) = setup_with_quotas!(calls_and_bytes);
+    client.record_usage(&subscription_id, &Symbol::new(&env, CALLS), &11_001);
+
+    let provider = client.get_subscription(&subscription_id).provider;
+    let subscriber_before = token_balance(&client, &accounts.user1);
+    let provider_before = token_balance(&client, &provider);
+
+    env.ledger().set_timestamp(START + PERIOD);
+    let charged = client.charge(&subscription_id);
+    assert_eq!(charged, AMOUNT + 50);
+
+    // The subscriber paid exactly the derived bill; the provider received it.
+    assert_eq!(
+        token_balance(&client, &accounts.user1),
+        subscriber_before - charged
+    );
+    assert_eq!(token_balance(&client, &provider), provider_before + charged);
+}
+
+#[test]
+fn failed_transfer_preserves_balances_and_meters_for_the_arrears_retry() {
+    let (env, token, _tc, client, accounts, _subscription_id) = setup!();
+    // Exactly the base: any overage makes the transfer fail.
+    let broke = Address::generate(&env);
+    StellarAssetClient::new(&env, &token).mint(&broke, &AMOUNT);
+    crate::approve_pulls(&env, &token, &broke, &client.address);
+    let broke_id = client.subscribe(&broke, &accounts.validator, &token, &AMOUNT, &PERIOD);
+    client.set_quotas(&broke_id, &calls_and_bytes(&env));
+    client.record_usage(&broke_id, &Symbol::new(&env, CALLS), &11_001);
+
+    let provider = client.get_subscription(&broke_id).provider;
+    let subscriber_before = token_balance(&client, &broke);
+    let provider_before = token_balance(&client, &provider);
+    let subscription_before = client.get_subscription(&broke_id);
+
+    env.ledger().set_timestamp(START + PERIOD);
+    // The transfer fails, so `charge` reports zero collected and moves no
+    // funds or meters; the subscription enters the arrears-retry state so
+    // the retry bills the exact attempted amount again.
+    assert_eq!(client.charge(&broke_id), 0);
+
+    assert_eq!(token_balance(&client, &broke), subscriber_before);
+    assert_eq!(token_balance(&client, &provider), provider_before);
+    // The meter freezes at the attempted amount: the retry bills the same.
+    assert_eq!(
+        client.get_usage(&broke_id, &Symbol::new(&env, CALLS)).units,
+        11_001
+    );
+    // State advances to PastDue with the failure recorded, while the
+    // billing fields stay put.
+    let subscription_after = client.get_subscription(&broke_id);
+    assert_eq!(subscription_after.status, SubscriptionStatus::PastDue);
+    assert_eq!(subscription_after.failed_attempts, 1);
+    assert_eq!(
+        subscription_after.last_charged,
+        subscription_before.last_charged
+    );
+    assert_eq!(subscription_after.quotas, subscription_before.quotas);
+}
+
+#[test]
+fn multiple_charges_across_periods_conserve_value() {
+    let (env, _token, _tc, client, accounts, subscription_id) = setup_with_quotas!(calls_and_bytes);
+    let calls = Symbol::new(&env, CALLS);
+    let provider = client.get_subscription(&subscription_id).provider;
+    let subscriber_before = token_balance(&client, &accounts.user1);
+    let provider_before = token_balance(&client, &provider);
+
+    let mut collected = 0_i128;
+    for period in 0..3_u64 {
+        client.record_usage(&subscription_id, &calls, &11_001);
+        env.ledger().set_timestamp(START + PERIOD * (period + 1));
+        collected += client.charge(&subscription_id);
+    }
+
+    // Conservation: everything the subscriber paid, the provider received.
+    assert_eq!(collected, 3 * (AMOUNT + 50));
+    assert_eq!(
+        token_balance(&client, &accounts.user1),
+        subscriber_before - collected
+    );
+    assert_eq!(
+        token_balance(&client, &provider),
+        provider_before + collected
+    );
+}
+
+#[test]
+fn zero_balance_subscription_charge_moves_to_past_due_without_moving_funds() {
+    let (env, token, _tc, client, accounts, _subscription_id) = setup!();
+    // A subscriber with no tokens at all: even the base cannot be collected.
+    let broke = Address::generate(&env);
+    let broke_id = client.subscribe(&broke, &accounts.validator, &token, &AMOUNT, &PERIOD);
+    let subscription_before = client.get_subscription(&broke_id);
+    let provider = subscription_before.provider.clone();
+    let provider_before = token_balance(&client, &provider);
+
+    env.ledger().set_timestamp(START + PERIOD);
+    assert_eq!(client.charge(&broke_id), 0);
+
+    // No funds moved in either direction.
+    assert_eq!(token_balance(&client, &broke), 0);
+    assert_eq!(token_balance(&client, &provider), provider_before);
+    // The failed attempt is recorded as the documented arrears-retry state.
+    let subscription_after = client.get_subscription(&broke_id);
+    assert_eq!(subscription_after.status, SubscriptionStatus::PastDue);
+    assert_eq!(subscription_after.failed_attempts, 1);
+    assert_eq!(
+        subscription_after.last_charged,
+        subscription_before.last_charged
+    );
 }
 
 /// Every event this contract published under `name` in the latest invocation,
@@ -980,6 +1302,21 @@ fn events_named(
             Some((body.topics[1..].to_vec(), body.data.clone()))
         })
         .collect()
+}
+
+fn assert_no_reconciliation_events(env: &Env, contract: &Address) {
+    for name in [
+        "charged",
+        "balance_debited",
+        "deposited",
+        "balance_refunded",
+        "usage_recorded",
+    ] {
+        assert!(
+            events_named(env, contract, name).is_empty(),
+            "unexpected {name} event"
+        );
+    }
 }
 
 /// Read one field out of a contract event's data, which the SDK encodes as an

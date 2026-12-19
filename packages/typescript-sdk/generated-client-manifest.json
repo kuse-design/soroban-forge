@@ -1,0 +1,60 @@
+{
+  "schema": "soroban-forge-generated-clients-v1",
+  "generatedAt": "2026-12-18T12:25:14.868Z",
+  "generationCommit": "0033b3312033f39bd395b0525e554dd7549810f5",
+  "contracts": [
+    {
+      "crateName": "soroban-forge-escrow",
+      "clientModule": "escrow",
+      "contractVersion": "0.2.1",
+      "generatedFiles": {
+        "src/clients/escrow.ts": "2d01f4a8bd3fad70a1db76a4cec9495597e0c075b9d15659fc7e3927d92665a5"
+      }
+    },
+    {
+      "crateName": "soroban-forge-vesting",
+      "clientModule": "vesting",
+      "contractVersion": "0.2.1",
+      "generatedFiles": {
+        "src/clients/vesting.ts": "a8285c91612a1ab05dac1364eea454ebfefe2ead9bdc9a89f7385219b645a076"
+      },
+      "standalonePackage": "vesting-client"
+    },
+    {
+      "crateName": "soroban-forge-multi-sig-wallet",
+      "clientModule": "multisig",
+      "contractVersion": "0.2.1",
+      "generatedFiles": {
+        "src/clients/multisig.ts": "5cdbc57e6e965e88ed0a0b8eb2a8b1b5ef3e465bee66441723eae374cf87a0a8"
+      },
+      "standalonePackage": "multi-sig-wallet-client"
+    },
+    {
+      "crateName": "soroban-forge-marketplace-royalties",
+      "clientModule": "marketplace",
+      "contractVersion": "0.2.1",
+      "generatedFiles": {
+        "src/clients/marketplace.ts": "b9108d94fc1bcbaec83b96aa3e69ba32817be6d5f05ec63ff47c241a5dda197d"
+      },
+      "standalonePackage": "marketplace-royalties-client"
+    },
+    {
+      "crateName": "soroban-forge-subscription-payments",
+      "clientModule": "subscription",
+      "contractVersion": "0.2.1",
+      "generatedFiles": {
+        "src/clients/subscription.ts": "7bd3683a4812d002e89c60537c63c4778e747a27c8fb49ed096ba2b5b9119108"
+      },
+      "standalonePackage": "subscription-payments-client"
+    },
+    {
+      "crateName": "soroban-forge-dao-governance",
+      "clientModule": "dao",
+      "contractVersion": "0.2.1",
+      "generatedFiles": {
+        "src/clients/dao.ts": "f5f18bac33a7bd761fc2a86d91853246d632fdff2a2a96cc96feadd27f07d569"
+      },
+      "standalonePackage": "dao-governance-client"
+    }
+  ]
+}
